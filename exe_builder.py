@@ -44,8 +44,6 @@ def main() -> int:
         "--collect-all",
         "pymupdf",
         "--hidden-import",
-        "pymkup",
-        "--hidden-import",
         "fitz",
         entry_script,
     ]

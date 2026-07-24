@@ -113,3 +113,124 @@ class CalloutLabelBuilder:
         d_token = f"d{xx}/{yy:g}"
         label = f"{bars} {d_token} \n L = {l_m} m"
         return label, source_nm, source_text, should_delete, source_xref
+
+
+def _format_spacing_token(value: float) -> str:
+    if value == int(value):
+        return str(int(value))
+    return f"{value:g}"
+
+
+_AS_SYMBOL = "A\u209b"  # A with subscript s (Aₛ)
+
+
+class ShearCalloutLabelBuilder:
+    """Build Schubbewehrung call-out text from shear inputs and hatch dimensions."""
+
+    @staticmethod
+    def _bar_count(area_m2: float, x_spacing_cm: float, y_spacing_cm: float) -> int:
+        spacing_m2 = (x_spacing_cm / 100.0) * (y_spacing_cm / 100.0)
+        return round(area_m2 / spacing_m2)
+
+    @staticmethod
+    def as_cm2_per_m2(
+        diameter_mm: int, x_spacing_cm: float, y_spacing_cm: float
+    ) -> float:
+        # d (mm) and spacings (cm, shown as mm in notation); ×100 → cm²/m².
+        return round(
+            (math.pi * diameter_mm**2 / 4)
+            / (x_spacing_cm * y_spacing_cm)
+            * 100.0,
+            1,
+        )
+
+    @staticmethod
+    def _as_line(
+        diameter_mm: int, x_spacing_cm: float, y_spacing_cm: float
+    ) -> str:
+        as_val = ShearCalloutLabelBuilder.as_cm2_per_m2(
+            diameter_mm, x_spacing_cm, y_spacing_cm
+        )
+        return f"{_AS_SYMBOL} = {as_val} cm²/m²"
+
+    @staticmethod
+    def preview_text(diameter_mm: int, x_spacing_cm: float, y_spacing_cm: float) -> str:
+        xs = _format_spacing_token(x_spacing_cm)
+        ys = _format_spacing_token(y_spacing_cm)
+        as_line = ShearCalloutLabelBuilder._as_line(
+            diameter_mm, x_spacing_cm, y_spacing_cm
+        )
+        return (
+            f"Schubbewehrung\n"
+            f"__ d{diameter_mm}/{xs}/{ys} 1-schnittig\n"
+            f"{as_line}\n"
+            f"x = __ m, y = __ m\n"
+            f"A = __ m²"
+        )
+
+    @staticmethod
+    def build_for_hatch(
+        row: dict[str, Any],
+        scale: int,
+        *,
+        diameter_mm: int,
+        x_spacing_cm: float,
+        y_spacing_cm: float,
+        document_width_cm: float,
+        document_height_cm: float,
+    ) -> str:
+        x_m = round((document_width_cm * scale) / 100.0, 1)
+        y_m = round((document_height_cm * scale) / 100.0, 1)
+        area_m2 = round(x_m * y_m, 1)
+        return ShearCalloutLabelBuilder._format_label(
+            area_m2,
+            diameter_mm=diameter_mm,
+            x_spacing_cm=x_spacing_cm,
+            y_spacing_cm=y_spacing_cm,
+            include_xy=True,
+            x_m=x_m,
+            y_m=y_m,
+        )
+
+    @staticmethod
+    def build_for_area_measurement_hatch(
+        area_m2: float,
+        *,
+        diameter_mm: int,
+        x_spacing_cm: float,
+        y_spacing_cm: float,
+    ) -> str:
+        return ShearCalloutLabelBuilder._format_label(
+            area_m2,
+            diameter_mm=diameter_mm,
+            x_spacing_cm=x_spacing_cm,
+            y_spacing_cm=y_spacing_cm,
+            include_xy=False,
+        )
+
+    @staticmethod
+    def _format_label(
+        area_m2: float,
+        *,
+        diameter_mm: int,
+        x_spacing_cm: float,
+        y_spacing_cm: float,
+        include_xy: bool,
+        x_m: float | None = None,
+        y_m: float | None = None,
+    ) -> str:
+        area_m2 = round(float(area_m2), 1)
+        bars = ShearCalloutLabelBuilder._bar_count(area_m2, x_spacing_cm, y_spacing_cm)
+        xs = _format_spacing_token(x_spacing_cm)
+        ys = _format_spacing_token(y_spacing_cm)
+        lines = [
+            "Schubbewehrung",
+            f"{bars} d{diameter_mm}/{xs}/{ys} 1-schnittig",
+            ShearCalloutLabelBuilder._as_line(
+                diameter_mm, x_spacing_cm, y_spacing_cm
+            ),
+        ]
+        if include_xy:
+            lines.append(f"x = {x_m} m, y = {y_m} m")
+        lines.append(f"A = {area_m2} m²")
+        return "\n".join(lines)
