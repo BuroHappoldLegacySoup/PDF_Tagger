@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import math
+from typing import Any
 
 import fitz
 
@@ -49,6 +50,214 @@ def hatch_axis_arrow_points(
     if vertical_hatch:
         return fitz.Point(hr.x1, cy), fitz.Point(hr.x0, cy)
     return fitz.Point(cx, hr.y0), fitz.Point(cx, hr.y1)
+
+
+_COMPASS_OPPOSITE: dict[str, str] = {
+    "N": "S",
+    "S": "N",
+    "E": "W",
+    "W": "E",
+    "NE": "SW",
+    "SW": "NE",
+    "NW": "SE",
+    "SE": "NW",
+}
+
+_COMPASS_UNIT: dict[str, tuple[float, float]] = {
+    "N": (0.0, -1.0),
+    "S": (0.0, 1.0),
+    "E": (1.0, 0.0),
+    "W": (-1.0, 0.0),
+    "NE": (1.0, -1.0),
+    "NW": (-1.0, -1.0),
+    "SE": (1.0, 1.0),
+    "SW": (-1.0, 1.0),
+}
+
+
+def opposite_compass_direction(direction: str) -> str:
+    """Return the compass direction opposite ``direction`` (e.g. ``N`` → ``S``)."""
+    d = direction if direction in _COMPASS_OPPOSITE else "N"
+    return _COMPASS_OPPOSITE[d]
+
+
+def compass_unit_vector(direction: str) -> tuple[float, float]:
+    """Unit vector for a compass direction in PyMuPDF page coordinates (y down)."""
+    dx, dy = _COMPASS_UNIT.get(direction, (0.0, 1.0))
+    n = math.hypot(dx, dy)
+    if n < 1e-12:
+        return (0.0, 1.0)
+    return dx / n, dy / n
+
+
+def hatch_document_dimensions_cm(row: dict[str, Any]) -> tuple[float, float]:
+    """Bluebeam Layout Document Width/Height (cm) from a hatch row."""
+    if row.get("document_width_cm") is not None and row.get("document_height_cm") is not None:
+        return float(row["document_width_cm"]), float(row["document_height_cm"])
+    return float(row["width_cm"]), float(row["height_cm"])
+
+
+def hatch_rotation_deg(row: dict[str, Any]) -> float:
+    """Rotation from a hatch row (pymkup ``rotation_deg`` or equivalent keys)."""
+    for key in ("rotation_deg", "rotation", "rotate", "Rotation", "Rotate"):
+        v = row.get(key)
+        if v is not None:
+            try:
+                return float(v) % 360.0
+            except (TypeError, ValueError):
+                pass
+    return 0.0
+
+
+def rotate_point_screen_cw(
+    cx: float, cy: float, px: float, py: float, deg: float
+) -> tuple[float, float]:
+    """Rotate ``(px, py)`` about ``(cx, cy)`` clockwise (PyMuPDF page space, y down)."""
+    if abs(deg) < 1e-9:
+        return px, py
+    rad = math.radians(deg)
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
+    dx = px - cx
+    dy = py - cy
+    return (
+        cx + dx * cos_a + dy * sin_a,
+        cy - dx * sin_a + dy * cos_a,
+    )
+
+
+def rotate_vector_screen_cw(ux: float, uy: float, deg: float) -> tuple[float, float]:
+    """Rotate a vector clockwise (PyMuPDF page space, y down)."""
+    if abs(deg) < 1e-9:
+        return ux, uy
+    rad = math.radians(deg)
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
+    return (
+        ux * cos_a + uy * sin_a,
+        -ux * sin_a + uy * cos_a,
+    )
+
+
+def rotate_vector_screen_ccw(ux: float, uy: float, deg: float) -> tuple[float, float]:
+    """Rotate a vector counter-clockwise (PDF ``/Rotate``, PyMuPDF page space, y down)."""
+    if abs(deg) < 1e-9:
+        return ux, uy
+    rad = math.radians(deg)
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
+    return (
+        ux * cos_a - uy * sin_a,
+        ux * sin_a + uy * cos_a,
+    )
+
+
+def _unit_vector(ux: float, uy: float) -> tuple[float, float]:
+    n = math.hypot(ux, uy)
+    if n < 1e-12:
+        return 0.0, 1.0
+    return ux / n, uy / n
+
+
+def hatch_width_axis_unit_vector(rotation_deg: float) -> tuple[float, float]:
+    """Unit vector for Bluebeam document width (local +x) in PyMuPDF page space.
+
+    PDF ``/Rotate`` on rectangle annotations is counter-clockwise; using clockwise
+    math flips tilted hatches (e.g. 15° becomes -15° on screen).
+    """
+    return _unit_vector(
+        *rotate_vector_screen_ccw(1.0, 0.0, float(rotation_deg) % 360.0)
+    )
+
+
+def hatch_width_arrow_points(
+    hr: fitz.Rect,
+    *,
+    width_cm: float | None = None,
+    height_cm: float | None = None,
+    rotation_deg: float = 0.0,
+    endpoint_inset_pt: float = 0.0,
+) -> tuple[fitz.Point, fitz.Point]:
+    """Endpoints on the hatch width axis (document width), edge to edge.
+
+    The width axis follows the rectangle ``/Rotate`` angle (local +x, CCW in PDF).
+    ``endpoint_inset_pt`` shortens each end (total length reduced by twice that).
+    """
+    cx = (hr.x0 + hr.x1) / 2.0
+    cy = (hr.y0 + hr.y1) / 2.0
+    rot = float(rotation_deg) % 360.0
+    ux, uy = hatch_width_axis_unit_vector(rot)
+
+    w_doc = float(width_cm) if width_cm is not None else 0.0
+    h_doc = float(height_cm) if height_cm is not None else 0.0
+    if w_doc > 0.0 and h_doc > 0.0:
+        hw = cm_to_pdf_points(w_doc) / 2.0
+        hh = cm_to_pdf_points(h_doc) / 2.0
+        ux_l, uy_l = rotate_vector_screen_ccw(ux, uy, -rot)
+        hits: list[float] = []
+        if abs(ux_l) > 1e-12:
+            hits.append(hw / abs(ux_l))
+        if abs(uy_l) > 1e-12:
+            hits.append(hh / abs(uy_l))
+        half_len = min(hits) if hits else hw
+    elif w_doc > 0.0:
+        half_len = cm_to_pdf_points(w_doc) / 2.0
+    else:
+        half_len = hr.width / 2.0
+
+    inset = max(0.0, float(endpoint_inset_pt))
+    half_len = max(0.0, half_len - inset)
+
+    return (
+        fitz.Point(cx - ux * half_len, cy - uy * half_len),
+        fitz.Point(cx + ux * half_len, cy + uy * half_len),
+    )
+
+
+# Backwards-compatible alias
+hatch_short_side_arrow_points = hatch_width_arrow_points
+
+
+def shear_x_label_point(
+    hr: fitz.Rect,
+    arrow_start: fitz.Point,
+    arrow_end: fitz.Point,
+    callout_placement: str,
+    *,
+    fontsize: float,
+    callout_center: tuple[float, float] | None = None,
+) -> fitz.Point:
+    """Place ``x`` on the hatch side opposite the call-out.
+
+    Uses the arrow perpendicular when ``callout_center`` is given (tilted hatches);
+    otherwise falls back to page-compass placement for axis-aligned boxes.
+    """
+    mid_x = (arrow_start.x + arrow_end.x) / 2.0
+    mid_y = (arrow_start.y + arrow_end.y) / 2.0
+    hcx = (hr.x0 + hr.x1) / 2.0
+    hcy = (hr.y0 + hr.y1) / 2.0
+
+    ax = arrow_end.x - arrow_start.x
+    ay = arrow_end.y - arrow_start.y
+    alen = math.hypot(ax, ay)
+    if alen < 1e-12:
+        ux, uy = 1.0, 0.0
+    else:
+        ux, uy = ax / alen, ay / alen
+    px, py = rotate_vector_screen_cw(ux, uy, 90.0)
+
+    if callout_center is not None:
+        ccx, ccy = callout_center
+        toward_x = ccx - hcx
+        toward_y = ccy - hcy
+    else:
+        toward_x, toward_y = compass_unit_vector(callout_placement)
+
+    if px * toward_x + py * toward_y > 0.0:
+        px, py = -px, -py
+
+    offset = max(fontsize * 0.85, 2.0)
+    return fitz.Point(mid_x + px * offset, mid_y + py * offset)
 
 
 def rect_centered_on(anchor_x: float, anchor_y: float, tw: float, th: float) -> fitz.Rect:

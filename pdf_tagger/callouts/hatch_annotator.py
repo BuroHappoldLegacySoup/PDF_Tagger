@@ -9,19 +9,29 @@ from typing import Any
 import fitz
 
 from pdf_tagger.callouts.callout_style import finalize_callout_appearance
+from pdf_tagger.callouts.bluebeam_layout import (
+    is_area_measurement_hatch,
+    layout_for_hatch,
+    shear_real_area_m2,
+)
 from pdf_tagger.callouts.geometry import (
     COMPASS_DIRECTION_ORDER,
     callout_leader_points_for_placement,
     choose_callout_rect_avoiding_obstacles,
     cm_to_pdf_points,
     hatch_axis_arrow_points,
+    hatch_width_arrow_points,
     inflate_rect,
+    rotate_vector_screen_ccw,
+    shear_x_label_point,
     measure_callout_box,
     pad_label_for_callout_vertical_center,
     pdf_rect_to_fitz_rect,
 )
-from pdf_tagger.callouts.label_builder import CalloutLabelBuilder
+from pdf_tagger.callouts.label_builder import CalloutLabelBuilder, ShearCalloutLabelBuilder
 from pdf_tagger.config import (
+    ANNOTATION_MODE_REGULAR,
+    ANNOTATION_MODE_SHEAR,
     CALLOUT_HATCH_OFFSET_HORIZONTAL_CM,
     CALLOUT_HATCH_OFFSET_VERTICAL_CM,
     CALLOUT_PAGE_EDGE_INSET_CM,
@@ -84,6 +94,76 @@ def _freetext_nm_on_page(page: fitz.Page) -> list[str]:
         if nid:
             out.append(nid)
     return out
+
+
+def _add_shear_x_mark(
+    page: fitz.Page,
+    center: fitz.Point,
+    *,
+    rotation_deg: float,
+    size: float,
+) -> None:
+    """Draw an ``x`` with line annotations (reliable at any hatch rotation)."""
+    half = size * 0.42
+    rot = float(rotation_deg) % 360.0
+    for extra in (45.0, 135.0):
+        ux, uy = rotate_vector_screen_ccw(1.0, 0.0, rot + extra)
+        p1 = fitz.Point(center.x - ux * half, center.y - uy * half)
+        p2 = fitz.Point(center.x + ux * half, center.y + uy * half)
+        leg = page.add_line_annot(p1, p2)
+        leg.set_colors(stroke=(0, 0, 0))
+        leg.set_border(width=0.75)
+        leg.set_info(subject="Shear x mark")
+        leg.update()
+
+
+def _add_shear_arrow_inside_hatch(
+    page: fitz.Page,
+    hatch_rect: fitz.Rect,
+    *,
+    width_cm: float,
+    height_cm: float,
+    rotation_deg: float,
+    callout_placement: str,
+    callout_rect: fitz.Rect,
+    fontsize: float,
+    hatch_line_thickness_pt: float = 0.0,
+) -> None:
+    """Arrow along document width; ``x`` opposite the call-out, rotated when tilted."""
+    line_thickness = max(0.0, float(hatch_line_thickness_pt))
+    p1, p2 = hatch_width_arrow_points(
+        hatch_rect,
+        width_cm=width_cm,
+        height_cm=height_cm,
+        rotation_deg=rotation_deg,
+        endpoint_inset_pt=line_thickness,
+    )
+    axis = page.add_line_annot(p1, p2)
+    axis.set_colors(stroke=(0, 0, 0))
+    axis.set_border(width=0.75)
+    axis.set_line_ends(
+        fitz.PDF_ANNOT_LE_OPEN_ARROW,
+        fitz.PDF_ANNOT_LE_OPEN_ARROW,
+    )
+    axis.set_info(subject="Shear hatch width")
+    axis.update()
+
+    callout_cx = (callout_rect.x0 + callout_rect.x1) / 2.0
+    callout_cy = (callout_rect.y0 + callout_rect.y1) / 2.0
+    label_pt = shear_x_label_point(
+        hatch_rect,
+        p1,
+        p2,
+        callout_placement,
+        fontsize=fontsize,
+        callout_center=(callout_cx, callout_cy),
+    )
+    _add_shear_x_mark(
+        page,
+        label_pt,
+        rotation_deg=rotation_deg,
+        size=fontsize + 2.0,
+    )
 
 
 class HatchCalloutAnnotator:
@@ -203,29 +283,33 @@ class HatchCalloutAnnotator:
         *,
         callout_fontsize: float | None = None,
         preferred_callout_direction: str | None = None,
+        annotation_mode: str = ANNOTATION_MODE_REGULAR,
+        shear_diameter_mm: int | None = None,
+        shear_x_spacing_cm: float | None = None,
+        shear_y_spacing_cm: float | None = None,
     ) -> None:
         llx, lly, urx, ury = row["rect_pdf"]
         pr = page.rect
         ph = pr.height
 
         hr = pdf_rect_to_fitz_rect(llx, lly, urx, ury, ph)
-        d_slash_search_rect = inflate_rect(
-            hr, cm_to_pdf_points(D_SLASH_TEXT_BOX_SEARCH_OFFSET_CM)
-        )
-        vertical_hatch = (row.get("hatch_pattern") or "").strip().lower() == "vertical"
-        p1, p2 = hatch_axis_arrow_points(hr, vertical_hatch=vertical_hatch)
-        axis = page.add_line_annot(p1, p2)
-        axis.set_colors(stroke=(0, 0, 0))
-        axis.set_border(width=0.75)
-        axis.set_line_ends(
-            fitz.PDF_ANNOT_LE_OPEN_ARROW,
-            fitz.PDF_ANNOT_LE_OPEN_ARROW,
-        )
-        axis.set_info(subject="Hatch axis")
-        axis.update()
+        is_shear = annotation_mode == ANNOTATION_MODE_SHEAR
 
         arrow_cx = (hr.x0 + hr.x1) / 2.0
         arrow_cy = (hr.y0 + hr.y1) / 2.0
+
+        if not is_shear:
+            vertical_hatch = (row.get("hatch_pattern") or "").strip().lower() == "vertical"
+            p1, p2 = hatch_axis_arrow_points(hr, vertical_hatch=vertical_hatch)
+            axis = page.add_line_annot(p1, p2)
+            axis.set_colors(stroke=(0, 0, 0))
+            axis.set_border(width=0.75)
+            axis.set_line_ends(
+                fitz.PDF_ANNOT_LE_OPEN_ARROW,
+                fitz.PDF_ANNOT_LE_OPEN_ARROW,
+            )
+            axis.set_info(subject="Hatch axis")
+            axis.update()
 
         fontsize = (
             float(callout_fontsize)
@@ -237,23 +321,63 @@ class HatchCalloutAnnotator:
         if pref_dir not in COMPASS_DIRECTION_ORDER:
             pref_dir = DEFAULT_CALLOUT_DIRECTION
         pidx = row["page_index"]
-        entries = page_text_boxes.get(pidx, [])
-        label, source_tb_nm, source_text, should_delete, source_xref = (
-            CalloutLabelBuilder.build(
-                row,
-                scale,
-                entries,
-                used_text_box_xrefs[pidx],
-                deleted_text_box_xrefs,
-                arrow_cx,
-                arrow_cy,
-                search_rect=d_slash_search_rect,
+
+        is_area_meas = False
+        if is_shear:
+            if (
+                shear_diameter_mm is None
+                or shear_x_spacing_cm is None
+                or shear_y_spacing_cm is None
+            ):
+                raise ValueError(
+                    "Shear mode requires diameter and X/Y spacing values."
+                )
+            is_area_meas = is_area_measurement_hatch(row)
+            if is_area_meas:
+                area_m2 = shear_real_area_m2(page, row, scale)
+                label = ShearCalloutLabelBuilder.build_for_area_measurement_hatch(
+                    area_m2,
+                    diameter_mm=shear_diameter_mm,
+                    x_spacing_cm=shear_x_spacing_cm,
+                    y_spacing_cm=shear_y_spacing_cm,
+                )
+                rot_deg = 0.0
+            else:
+                doc_w, doc_h, rot_deg = layout_for_hatch(page, row)
+                label = ShearCalloutLabelBuilder.build_for_hatch(
+                    row,
+                    scale,
+                    diameter_mm=shear_diameter_mm,
+                    x_spacing_cm=shear_x_spacing_cm,
+                    y_spacing_cm=shear_y_spacing_cm,
+                    document_width_cm=doc_w,
+                    document_height_cm=doc_h,
+                )
+            source_tb_nm = None
+            source_text = ""
+            should_delete = False
+        else:
+            d_slash_search_rect = inflate_rect(
+                hr, cm_to_pdf_points(D_SLASH_TEXT_BOX_SEARCH_OFFSET_CM)
             )
-        )
-        if source_xref is not None:
-            used_text_box_xrefs[pidx].add(source_xref)
+            entries = page_text_boxes.get(pidx, [])
+            label, source_tb_nm, source_text, should_delete, source_xref = (
+                CalloutLabelBuilder.build(
+                    row,
+                    scale,
+                    entries,
+                    used_text_box_xrefs[pidx],
+                    deleted_text_box_xrefs,
+                    arrow_cx,
+                    arrow_cy,
+                    search_rect=d_slash_search_rect,
+                )
+            )
+            if source_xref is not None:
+                used_text_box_xrefs[pidx].add(source_xref)
+
         label = pad_label_for_callout_vertical_center(label)
-        text_rgb = (1, 0, 0) if source_xref is None else (0, 0, 0)
+        text_rgb = (0, 0, 0) if is_shear else ((1, 0, 0) if source_xref is None else (0, 0, 0))
         tw, th = measure_callout_box(label, fontsize=fontsize, fontname=fontname)
 
         out_gap = 6.0
@@ -314,6 +438,21 @@ class HatchCalloutAnnotator:
         )
 
         placed_callout_rects[pidx].append(tr)
+
+        if is_shear and not is_area_meas:
+            _add_shear_arrow_inside_hatch(
+                page,
+                hr,
+                width_cm=doc_w,
+                height_cm=doc_h,
+                rotation_deg=rot_deg,
+                callout_placement=placement,
+                callout_rect=tr,
+                fontsize=fontsize,
+                hatch_line_thickness_pt=float(
+                    row.get("hatch_line_thickness_pt") or 0.0
+                ),
+            )
 
         if should_delete:
             self._delete_source_text_box(

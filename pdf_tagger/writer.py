@@ -7,15 +7,13 @@ from pathlib import Path
 
 import fitz
 
-from pdf_tagger.pymkup_metadata_fix import apply_pymkup_missing_creator_fix
-
-apply_pymkup_missing_creator_fix()
-from pymkup import Pymkup
-
+from pdf_tagger.hatch_rows import extract_hatch_rows
+from pdf_tagger.callouts.bluebeam_layout import normalize_hatch_document_dimensions
 from pdf_tagger.callouts.geometry import pdf_rect_to_fitz_rect
 from pdf_tagger.callouts.hatch_annotator import HatchCalloutAnnotator
 from pdf_tagger.callouts.text_boxes import TextBoxExtractor
 from pdf_tagger.config import (
+    ANNOTATION_MODE_REGULAR,
     DEFAULT_SCALE,
     DEFAULT_CALLOUT_DIRECTION,
     DEFAULT_CALLOUT_FONT_SIZE,
@@ -36,6 +34,10 @@ class TaggedPdfWriter:
         *,
         callout_fontsize: float = DEFAULT_CALLOUT_FONT_SIZE,
         preferred_callout_direction: str = DEFAULT_CALLOUT_DIRECTION,
+        annotation_mode: str = ANNOTATION_MODE_REGULAR,
+        shear_diameter_mm: int | None = None,
+        shear_x_spacing_cm: float | None = None,
+        shear_y_spacing_cm: float | None = None,
     ) -> Path:
         src = Path(src_path).resolve()
         if out_path is None:
@@ -46,15 +48,14 @@ class TaggedPdfWriter:
                 out = out.with_suffix(".pdf")
             out.parent.mkdir(parents=True, exist_ok=True)
 
-        mk = Pymkup(str(src))
-        rows = mk.hatch_rectangles_with_nearest_text()
-        mk.fd.close()
-
-        if not rows:
-            raise ValueError("No hatch-filled rectangles found; no output written.")
-
         doc = fitz.open(str(src))
         try:
+            rows = extract_hatch_rows(doc)
+
+            if not rows:
+                raise ValueError("No hatch-filled markups found; no output written.")
+
+            normalize_hatch_document_dimensions(rows)
             page_indices = sorted({r["page_index"] for r in rows})
             page_text_boxes = {
                 pidx: TextBoxExtractor.entries_from_page(doc[pidx])
@@ -97,6 +98,10 @@ class TaggedPdfWriter:
                     placed_callout_rects,
                     callout_fontsize=callout_fontsize,
                     preferred_callout_direction=preferred_callout_direction,
+                    annotation_mode=annotation_mode,
+                    shear_diameter_mm=shear_diameter_mm,
+                    shear_x_spacing_cm=shear_x_spacing_cm,
+                    shear_y_spacing_cm=shear_y_spacing_cm,
                 )
 
             doc.save(str(out), garbage=4, deflate=True, incremental=False)
@@ -113,6 +118,10 @@ def write_tagged_pdf(
     *,
     callout_fontsize: float = DEFAULT_CALLOUT_FONT_SIZE,
     preferred_callout_direction: str = DEFAULT_CALLOUT_DIRECTION,
+    annotation_mode: str = ANNOTATION_MODE_REGULAR,
+    shear_diameter_mm: int | None = None,
+    shear_x_spacing_cm: float | None = None,
+    shear_y_spacing_cm: float | None = None,
 ) -> Path:
     """Convenience wrapper around :class:`TaggedPdfWriter`."""
     return TaggedPdfWriter().write(
@@ -121,4 +130,8 @@ def write_tagged_pdf(
         out_path=out_path,
         callout_fontsize=callout_fontsize,
         preferred_callout_direction=preferred_callout_direction,
+        annotation_mode=annotation_mode,
+        shear_diameter_mm=shear_diameter_mm,
+        shear_x_spacing_cm=shear_x_spacing_cm,
+        shear_y_spacing_cm=shear_y_spacing_cm,
     )
